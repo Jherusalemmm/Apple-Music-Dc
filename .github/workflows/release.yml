@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag'
+        required: true
+        default: 'v1.0.0'
+      purge_old_releases:
+        description: 'Delete all existing GitHub releases before creating this release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.prep.outputs.tag }}
+    steps:
+      - name: Reset and create Release
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            PURGE_ALL="${{ inputs.purge_old_releases }}"
+          else
+            TAG="${{ github.ref_name }}"
+            PURGE_ALL="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          REPO="${{ github.repository }}"
+          while IFS=$'\t' read -r rel_id rel_tag is_draft; do
+            [ -z "$rel_id" ] && continue
+            should_delete="false"
+            if [ "$PURGE_ALL" = "true" ] || [ "$rel_tag" = "$TAG" ] || [ "$is_draft" = "true" ] || [ -z "$rel_tag" ] || [[ "$rel_tag" == untagged-* ]]; then
+              should_delete="true"
+            elif ! gh api "repos/$REPO/git/ref/tags/$rel_tag" >/dev/null 2>&1; then
+              should_delete="true"
+            fi
+            if [ "$should_delete" = "true" ]; then
+              echo "Deleting release id=$rel_id tag=$rel_tag draft=$is_draft"
+              gh api -X DELETE "repos/$REPO/releases/$rel_id" || true
+            fi
+          done < <(gh api --paginate "repos/$REPO/releases" --jq '.[] | "\(.id)\t\(.tag_name // "")\t\(.draft)"')
+
+          NOTES=$'### Windows\n- **Standart (Arayüzlü):** `AppleMusicDC-Windows.exe` (Windows 10/11 x64 — .NET 11 Desktop Runtime gerektirir)\n- **Native AOT (Düşük RAM, Yalnızca Tepsi):** `AppleMusicDC-Windows-NativeAOT.exe` (Ek runtime gerektirmez)\n- **Rust (Minimum Kaynak, Yalnızca Tepsi):** `AppleMusicDC-Windows-Rust.exe` (Ek runtime gerektirmez)\n\n### macOS\n- **İndir:** `AppleMusicDC-macOS.zip` (macOS 13+ Universal — Apple Silicon & Intel)\n- Zip içindeki `AppleMusicDC.app` uygulamasını çalıştırın (ilk açılışta sağ tık > **Aç** ile onaylayıp Music iznini verin).'
+          gh release create "$TAG" --repo "$REPO" --title "AppleMusicDC $TAG" --notes "$NOTES"
+
+  release-windows:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Strict analyzer build
+        shell: pwsh
+        run: dotnet build AppleMusicDC.csproj -c Release --no-incremental -p:WarningLevel=9999 -p:AnalysisLevel=latest-recommended
+
+      - name: Run Windows tests
+        shell: pwsh
+        run: dotnet run --project tests/AppleMusicDC.Tests/AppleMusicDC.Tests.csproj -c Release
+
+      - name: Publish Windows exe
+        shell: pwsh
+        run: |
+          dotnet publish AppleMusicDC.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish
+          Move-Item -Force "publish/AppleMusicDC.exe" "publish/AppleMusicDC-Windows.exe"
+
+      - name: Upload Windows asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.prepare-release.outputs.tag }}" "publish/AppleMusicDC-Windows.exe" --repo "${{ github.repository }}" --clobber
+
+  release-windows-aot:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: native-aot
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Strict analyzer build
+        shell: pwsh
+        run: dotnet build AppleMusicDC.csproj -c Release --no-incremental -p:PublishAot=false -p:WarningLevel=9999 -p:AnalysisLevel=latest-recommended
+
+      - name: Run Native AOT tests
+        shell: pwsh
+        run: dotnet run --project tests/AppleMusicDC.NativeAot.Tests/AppleMusicDC.NativeAot.Tests.csproj -c Release -p:PublishAot=false
+
+      - name: Publish Windows Native AOT exe
+        shell: pwsh
+        run: |
+          dotnet publish AppleMusicDC.csproj -c Release -r win-x64 -p:TreatWarningsAsErrors=true -o publish-aot
+          Move-Item -Force "publish-aot/AppleMusicDC.exe" "publish-aot/AppleMusicDC-Windows-NativeAOT.exe"
+
+      - name: Upload Windows Native AOT asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.prepare-release.outputs.tag }}" "publish-aot/AppleMusicDC-Windows-NativeAOT.exe" --repo "${{ github.repository }}" --clobber
+
+  release-windows-rust:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: rust
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Build Windows Rust exe
+        shell: pwsh
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release
+          Copy-Item -Force "target/release/AppleMusicDC.exe" "AppleMusicDC-Windows-Rust.exe"
+
+      - name: Upload Windows Rust asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.prepare-release.outputs.tag }}" "AppleMusicDC-Windows-Rust.exe" --repo "${{ github.repository }}" --clobber
+
+  release-macos:
+    needs: prepare-release
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+
+      - name: Build Universal macOS app
+        run: |
+          bash macos/build-macos.sh publish-macos
+          ARCHS="$(lipo -archs publish-macos/AppleMusicDC.app/Contents/MacOS/AppleMusicDC)"
+          echo "Built architectures: $ARCHS"
+          codesign --verify --deep --strict publish-macos/AppleMusicDC.app
+
+      - name: Smoke test macOS binary
+        run: |
+          publish-macos/AppleMusicDC.app/Contents/MacOS/AppleMusicDC --minimized &
+          APP_PID=$!
+          sleep 3
+          kill -0 "$APP_PID"
+          kill "$APP_PID" || true
+
+      - name: Upload macOS asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.prepare-release.outputs.tag }}" "publish-macos/AppleMusicDC-macOS.zip" --repo "${{ github.repository }}" --clobber

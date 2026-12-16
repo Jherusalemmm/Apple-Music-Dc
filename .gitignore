@@ -1,0 +1,11 @@
+bin/
+obj/
+publish/
+publish-macos/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+GEMINI.md
