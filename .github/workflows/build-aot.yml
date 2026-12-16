@@ -1,0 +1,26 @@
+name: Build Native AOT
+
+on:
+  push:
+    branches: [native-aot]
+  pull_request:
+    branches: [native-aot]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Strict analyzer build
+        run: dotnet build AppleMusicDC.csproj -c Release --no-incremental -p:PublishAot=false -p:WarningLevel=9999 -p:AnalysisLevel=latest-recommended
+
+      - name: Run Native AOT tests
+        run: dotnet run --project tests/AppleMusicDC.NativeAot.Tests/AppleMusicDC.NativeAot.Tests.csproj -c Release -p:PublishAot=false
+
+      - name: Publish Native AOT
+        run: dotnet publish AppleMusicDC.csproj -c Release -r win-x64 -p:TreatWarningsAsErrors=true -o publish-aot
