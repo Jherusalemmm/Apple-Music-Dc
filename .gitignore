@@ -1,0 +1,11 @@
+bin/
+obj/
+publish/
+publish-macos/
+target/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
