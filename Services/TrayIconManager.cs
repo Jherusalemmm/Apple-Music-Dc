@@ -10,6 +10,8 @@ public sealed class TrayIconManager : IDisposable
     private const uint WmCallback = WmApp + 1;
     private const uint WmStateUpdated = WmApp + 2;
     private const uint WmEnsureTray = WmApp + 3;
+    private const uint WmClose = 0x0010;
+    private const uint WmEndSession = 0x0016;
     private const uint WmTimer = 0x0113;
     private const int WmLButtonUp = 0x0202;
     private const int WmRButtonUp = 0x0205;
@@ -58,14 +60,17 @@ public sealed class TrayIconManager : IDisposable
     private bool _iconAdded;
     private bool _disposed;
 
+    private readonly Func<bool>? _queryStartupEnabled;
+
     public event Action? ToggleEnabledRequested;
     public event Action? ToggleStartupRequested;
     public event Action? ExitRequested;
 
-    public unsafe TrayIconManager(bool initialEnabled, bool initialStartWithWindows)
+    public unsafe TrayIconManager(bool initialEnabled, bool initialStartWithWindows, Func<bool>? queryStartupEnabled = null)
     {
         _enabled = initialEnabled;
         _startWithWindows = initialStartWithWindows;
+        _queryStartupEnabled = queryStartupEnabled;
         _instance = this;
 
         var hInstance = GetModuleHandleW(null);
@@ -197,6 +202,9 @@ public sealed class TrayIconManager : IDisposable
     {
         result = IntPtr.Zero;
 
+        if (_disposed)
+            return false;
+
         if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
         {
             _iconAdded = false;
@@ -237,7 +245,13 @@ public sealed class TrayIconManager : IDisposable
             }
         }
 
-        if (msg == 0x0010)
+        if (msg == WmClose)
+        {
+            PostQuitMessage(0);
+            return true;
+        }
+
+        if (msg == WmEndSession && wParam != IntPtr.Zero)
         {
             PostQuitMessage(0);
             return true;
@@ -321,14 +335,22 @@ public sealed class TrayIconManager : IDisposable
 
     private void ShowContextMenu(IntPtr hwnd)
     {
+        if (_disposed)
+            return;
+
         var menu = CreatePopupMenu();
         if (menu == IntPtr.Zero) return;
+
+        bool? liveStartup = null;
+        try { liveStartup = _queryStartupEnabled?.Invoke(); } catch { }
 
         string statusLine;
         bool enabled;
         bool startWithWindows;
         lock (_stateLock)
         {
+            if (liveStartup.HasValue)
+                _startWithWindows = liveStartup.Value;
             statusLine = _statusLine;
             enabled = _enabled;
             startWithWindows = _startWithWindows;

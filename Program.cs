@@ -43,7 +43,7 @@ internal static class Program
         AppSettings settings = settingsService.Load();
 
         using var coordinator = new PresenceCoordinator(settings);
-        using var tray = new TrayIconManager(settings.Enabled, settings.StartWithWindows);
+        using var tray = new TrayIconManager(settings.Enabled, settings.StartWithWindows, () => settingsService.IsStartupEnabled());
         using var ensureTrayEvent = new EventWaitHandle(false, EventResetMode.AutoReset, EnsureTrayEventName);
         RegisteredWaitHandle? ensureTrayWait = ThreadPool.RegisterWaitForSingleObject(
             ensureTrayEvent,
@@ -60,7 +60,7 @@ internal static class Program
             lock (uiLock)
             {
                 settings.Enabled = !settings.Enabled;
-                settingsService.Save(settings);
+                _ = settingsService.Save(settings, applyStartup: false);
                 snapshot = CloneSettings(settings);
             }
             coordinator.UpdateSettings(snapshot);
@@ -73,8 +73,9 @@ internal static class Program
             lock (uiLock)
             {
                 settings.StartWithWindows = !settings.StartWithWindows;
-                settingsService.Save(settings);
-                settings = settingsService.Load();
+                bool applied = settingsService.Save(settings, applyStartup: true);
+                if (!applied)
+                    settings.StartWithWindows = settingsService.IsStartupEnabled();
                 snapshot = CloneSettings(settings);
             }
             coordinator.UpdateSettings(snapshot);
@@ -105,11 +106,16 @@ internal static class Program
         finally
         {
             try { _ = ensureTrayWait.Unregister(null); } catch { }
+            try { tray.Dispose(); } catch { }
             try
             {
-                coordinator.StopAsync().GetAwaiter().GetResult();
+                coordinator.StopAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                StartupLogger.Log($"NativeAOT StopAsync error: {ex.Message}");
+            }
+            try { singleInstanceMutex.ReleaseMutex(); } catch { }
         }
     }
 

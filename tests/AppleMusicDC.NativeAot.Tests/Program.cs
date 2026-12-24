@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.IO;
+using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 using AppleMusicDC.Models;
 using AppleMusicDC.Services;
@@ -174,9 +177,22 @@ void CheckEqual<T>(string name, T actual, T expected)
 // 6. SettingsService
 {
     CheckEqual("ExtractExePath quoted", SettingsService.ExtractExePathFromRunValue("\"C:\\Program Files\\AppleMusicDC\\AppleMusicDC.exe\" --minimized"), @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe");
+    CheckEqual("ExtractExePath unquoted spaces with arg", SettingsService.ExtractExePathFromRunValue(@"C:\Program Files\AppleMusicDC\AppleMusicDC.exe --minimized"), @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe");
     CheckEqual("ExtractExePath unquoted with arg", SettingsService.ExtractExePathFromRunValue(@"C:\App\AppleMusicDC.exe --minimized"), @"C:\App\AppleMusicDC.exe");
+    CheckEqual("ExtractExePath bare", SettingsService.ExtractExePathFromRunValue(@"C:\App\AppleMusicDC.exe"), @"C:\App\AppleMusicDC.exe");
+
+    CheckEqual("IsCanonicalRunValue quoted exact", SettingsService.IsCanonicalRunValue("\"C:\\Program Files\\AppleMusicDC\\AppleMusicDC.exe\"", @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe"), true);
+    CheckEqual("IsCanonicalRunValue unquoted rejected", SettingsService.IsCanonicalRunValue(@"C:\Program Files\AppleMusicDC\AppleMusicDC.exe", @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe"), false);
+    CheckEqual("IsCanonicalRunValue minimized arg rejected", SettingsService.IsCanonicalRunValue("\"C:\\Program Files\\AppleMusicDC\\AppleMusicDC.exe\" --minimized", @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe"), false);
+
     CheckEqual("StartupApproved 0x02 enabled", SettingsService.IsStartupApprovedDisabled([0x02, 0x00]), false);
+    CheckEqual("StartupApproved 0x06 enabled", SettingsService.IsStartupApprovedDisabled([0x06, 0x00]), false);
     CheckEqual("StartupApproved 0x03 disabled", SettingsService.IsStartupApprovedDisabled([0x03, 0x00]), true);
+    CheckEqual("StartupApproved 0x07 disabled", SettingsService.IsStartupApprovedDisabled([0x07, 0x00]), true);
+    CheckEqual("StartupApproved 0x01 disabled", SettingsService.IsStartupApprovedDisabled([0x01, 0x00]), true);
+    CheckEqual("StartupApproved 0x00 not enabled", SettingsService.IsStartupApprovedDisabled([0x00, 0x00]), true);
+    CheckEqual("StartupApproved null", SettingsService.IsStartupApprovedDisabled(null), false);
+    CheckEqual("StartupApproved empty", SettingsService.IsStartupApprovedDisabled([]), false);
 
     string tempDir = Path.Combine(Path.GetTempPath(), $"AppleMusicDC-AotTest-{Guid.NewGuid():N}");
     try
@@ -184,7 +200,7 @@ void CheckEqual<T>(string name, T actual, T expected)
         string tempSettingsFile = Path.Combine(tempDir, "settings.json");
         var svc = new SettingsService(tempSettingsFile);
         var saved = new AppSettings { Enabled = false, StartWithWindows = true, StartMinimized = true };
-        svc.Save(saved);
+        CheckEqual("Settings Save returns true", svc.Save(saved, applyStartup: false), true);
         Check("Atomic Save removes .tmp", !File.Exists(tempSettingsFile + ".tmp"));
         var loaded = svc.Load();
         CheckEqual("Settings round-trip Enabled", loaded.Enabled, false);
@@ -196,6 +212,11 @@ void CheckEqual<T>(string name, T actual, T expected)
         if (Directory.Exists(tempDir))
             Directory.Delete(tempDir, true);
     }
+}
+
+// 6b. Bounded Shutdown & Stalled Pipe IPC Tests
+{
+    await RunBoundedShutdownTestsAsync();
 }
 
 // 7. Version check
@@ -224,3 +245,103 @@ void CheckEqual<T>(string name, T actual, T expected)
 Console.WriteLine();
 Console.WriteLine($"Total: {passed + failed}, Passed: {passed}, Failed: {failed}");
 return failed == 0 ? 0 : 1;
+
+async Task RunBoundedShutdownTestsAsync()
+{
+    // 1. Live mock + stalled-pipe Discord IPC shutdown
+    string pipeName = $"applemusicdc-aot-stall-{Guid.NewGuid():N}";
+    using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    using var server = new NamedPipeServerStream(
+        pipeName,
+        PipeDirection.InOut,
+        1,
+        PipeTransmissionMode.Byte,
+        PipeOptions.Asynchronous);
+
+    var serverTask = Task.Run(async () =>
+    {
+        await server.WaitForConnectionAsync(serverCts.Token);
+        _ = await ReadPipeFrameAsync(server, serverCts.Token);
+        await WritePipeFrameAsync(server, 1, """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"username":"aottest"}}}""", serverCts.Token);
+        try { await Task.Delay(Timeout.Infinite, serverCts.Token); } catch { }
+    }, serverCts.Token);
+
+    using (var client = new DiscordIpcClient(() => [pipeName]) { WriteTimeout = TimeSpan.FromMilliseconds(300) })
+    {
+        bool connected = await client.ConnectAsync(serverCts.Token);
+        Check("AOT IPC ConnectAsync", connected);
+        CheckEqual("AOT IPC username status", client.LastStatus, "Bağlandı (aottest)");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var clearCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        _ = await client.ClearActivityAsync(clearCts.Token);
+        await client.DisconnectAsync(TimeSpan.FromMilliseconds(300));
+        sw.Stop();
+
+        Check("AOT stalled-pipe shutdown bounded < 2500ms", sw.ElapsedMilliseconds < 2500, $"elapsed={sw.ElapsedMilliseconds}ms");
+        CheckEqual("AOT stalled-pipe disconnected", client.IsConnected, false);
+    }
+
+    serverCts.Cancel();
+    try { await serverTask; } catch { }
+
+    // 2. PresenceCoordinator.StopAsync bounds a hung detector
+    using var releaseDetector = new ManualResetEventSlim(false);
+    using var dummyDiscord = new DiscordIpcClient(() => []);
+    using (var coord = new PresenceCoordinator(
+        new AppSettings { Enabled = true },
+        async _ =>
+        {
+            await Task.Run(() => releaseDetector.Wait(TimeSpan.FromSeconds(5)));
+            return null;
+        },
+        dummyDiscord))
+    {
+        coord.Start();
+        await Task.Delay(120);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await coord.StopAsync(TimeSpan.FromMilliseconds(800));
+        sw.Stop();
+        Check("AOT Coordinator.StopAsync bounded < 2500ms", sw.ElapsedMilliseconds < 2500, $"elapsed={sw.ElapsedMilliseconds}ms");
+    }
+    releaseDetector.Set();
+}
+
+static async Task WritePipeFrameAsync(Stream stream, int opcode, string json, CancellationToken ct)
+{
+    byte[] body = Encoding.UTF8.GetBytes(json);
+    byte[] packet = new byte[8 + body.Length];
+    BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(0, 4), opcode);
+    BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(4, 4), body.Length);
+    Buffer.BlockCopy(body, 0, packet, 8, body.Length);
+    await stream.WriteAsync(packet, ct);
+    await stream.FlushAsync(ct);
+}
+
+static async Task<(int Opcode, string Json)?> ReadPipeFrameAsync(Stream stream, CancellationToken ct)
+{
+    byte[] header = new byte[8];
+    if (!await ReadExactBytesAsync(stream, header, ct))
+        return null;
+
+    int opcode = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(0, 4));
+    int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
+    byte[] body = new byte[length];
+    if (length > 0 && !await ReadExactBytesAsync(stream, body, ct))
+        return null;
+
+    return (opcode, Encoding.UTF8.GetString(body));
+}
+
+static async Task<bool> ReadExactBytesAsync(Stream stream, byte[] buffer, CancellationToken ct)
+{
+    int offset = 0;
+    while (offset < buffer.Length)
+    {
+        int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), ct);
+        if (read == 0)
+            return false;
+        offset += read;
+    }
+    return true;
+}

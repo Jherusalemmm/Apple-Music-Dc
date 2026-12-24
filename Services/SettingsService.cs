@@ -86,19 +86,39 @@ public sealed class SettingsService
         return new AppSettings { StartWithWindows = _manageRegistry && SyncStartupStateOnLoad() };
     }
 
-    public void Save(AppSettings settings)
+    public bool Save(AppSettings settings, bool applyStartup = false)
     {
-        var dir = Path.GetDirectoryName(_filePath);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
-
         var tmpPath = _filePath + ".tmp";
-        File.WriteAllText(tmpPath, JsonSerializer.Serialize(settings, SettingsJsonContext.Default.AppSettings), Encoding.UTF8);
-        File.Move(tmpPath, _filePath, overwrite: true);
+        try
+        {
+            var dir = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
 
-        if (_manageRegistry)
-            ApplyStartupSetting(settings.StartWithWindows);
+            File.WriteAllText(tmpPath, JsonSerializer.Serialize(settings, SettingsJsonContext.Default.AppSettings), Encoding.UTF8);
+            File.Move(tmpPath, _filePath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                    File.Delete(tmpPath);
+            }
+            catch { }
+
+            if (_manageRegistry)
+                StartupLogger.Log($"SettingsService.Save failed: {ex.Message}");
+            return false;
+        }
+
+        if (_manageRegistry && applyStartup)
+            return ApplyStartupSetting(settings.StartWithWindows);
+
+        return true;
     }
+
+    public bool IsStartupEnabled() => _manageRegistry && SyncStartupStateOnLoad(repairIfNeeded: false);
 
     private static string? GetCurrentAppExePath()
     {
@@ -125,12 +145,29 @@ public sealed class SettingsService
         if (File.Exists(trimmed))
             return trimmed;
 
+        int searchFrom = 0;
+        while (searchFrom < trimmed.Length)
+        {
+            int exeIdx = trimmed.IndexOf(".exe", searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (exeIdx < 0)
+                break;
+
+            int endIdx = exeIdx + 4;
+            if (endIdx == trimmed.Length || char.IsWhiteSpace(trimmed[endIdx]))
+                return trimmed[..endIdx].Trim();
+
+            searchFrom = endIdx;
+        }
+
         var firstSpace = trimmed.IndexOf(' ');
         return firstSpace > 0 ? trimmed[..firstSpace] : trimmed;
     }
 
+    internal static bool IsCanonicalRunValue(string raw, string exePath) =>
+        string.Equals(raw.Trim(), $"\"{exePath}\"", StringComparison.Ordinal);
+
     internal static bool IsStartupApprovedDisabled(byte[]? bytes) =>
-        bytes is { Length: > 0 } && (bytes[0] & 1) != 0;
+        bytes is { Length: > 0 } && bytes[0] is not 0x02 and not 0x06;
 
     private static bool IsStartupDisabledByTaskManager()
     {
@@ -145,7 +182,7 @@ public sealed class SettingsService
         return false;
     }
 
-    private static bool SyncStartupStateOnLoad()
+    private static bool SyncStartupStateOnLoad(bool repairIfNeeded = true)
     {
         try
         {
@@ -162,9 +199,12 @@ public sealed class SettingsService
             if (currentExe is not null)
             {
                 if (!string.Equals(registeredPath, currentExe, StringComparison.OrdinalIgnoreCase)
-                    || val.Contains("--minimized", StringComparison.OrdinalIgnoreCase))
+                    || !IsCanonicalRunValue(val, currentExe))
                 {
-                    ApplyStartupSetting(true);
+                    if (repairIfNeeded)
+                        return ApplyStartupSetting(true);
+
+                    return string.Equals(registeredPath, currentExe, StringComparison.OrdinalIgnoreCase);
                 }
 
                 return true;
@@ -172,24 +212,32 @@ public sealed class SettingsService
 
             return !string.IsNullOrWhiteSpace(registeredPath) && File.Exists(registeredPath);
         }
-        catch
+        catch (Exception ex)
         {
+            StartupLogger.Log($"SyncStartupStateOnLoad failed: {ex.Message}");
             return false;
         }
     }
 
-    private static void ApplyStartupSetting(bool enable)
+    private static bool ApplyStartupSetting(bool enable)
     {
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(RunRegistryKey, true);
-            if (key is null) return;
+            if (key is null)
+            {
+                StartupLogger.Log("ApplyStartupSetting failed: could not open Run registry key.");
+                return false;
+            }
 
             if (enable)
             {
                 var exePath = GetCurrentAppExePath();
                 if (exePath is null)
-                    return;
+                {
+                    StartupLogger.Log("ApplyStartupSetting(true) skipped: process is dotnet.exe or exe path missing.");
+                    return false;
+                }
 
                 key.SetValue(AppRegistryName, $"\"{exePath}\"");
 
@@ -205,8 +253,9 @@ public sealed class SettingsService
                             approvedKey.SetValue(AppRegistryName, enabledBytes, RegistryValueKind.Binary);
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        StartupLogger.Log($"ApplyStartupSetting StartupApproved repair failed: {ex.Message}");
                         try
                         {
                             using var approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRegistryKey, true);
@@ -215,6 +264,8 @@ public sealed class SettingsService
                         catch { }
                     }
                 }
+
+                return !IsStartupDisabledByTaskManager();
             }
             else
             {
@@ -225,8 +276,14 @@ public sealed class SettingsService
                     approvedKey?.DeleteValue(AppRegistryName, false);
                 }
                 catch { }
+
+                return true;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            StartupLogger.Log($"ApplyStartupSetting({enable}) failed: {ex.Message}");
+            return false;
+        }
     }
 }

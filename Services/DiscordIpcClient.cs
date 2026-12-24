@@ -19,26 +19,50 @@ public sealed class DiscordIpcClient : IDisposable
     private const int OpPong = 4;
 
     private readonly SemaphoreSlim _ioLock = new(1, 1);
+    private readonly Func<IEnumerable<string>> _pipeNameProvider;
     private NamedPipeClientStream? _pipe;
     private CancellationTokenSource? _readerCts;
+    private CancellationTokenSource? _connectionCts;
+    private volatile bool _disposed;
     private volatile string _lastStatus = "Bağlı değil";
 
-    public bool IsConnected => _pipe is { IsConnected: true };
+    internal TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
+    public DiscordIpcClient() : this(null) { }
+
+    internal DiscordIpcClient(Func<IEnumerable<string>>? pipeNameProvider)
+    {
+        _pipeNameProvider = pipeNameProvider ?? GetAvailableDiscordPipeNames;
+    }
+
+    public bool IsConnected => !_disposed && _pipe is { IsConnected: true };
     public string LastStatus => _lastStatus;
 
     public async Task<bool> ConnectAsync(CancellationToken ct = default)
     {
-        await _ioLock.WaitAsync(ct);
+        if (_disposed)
+            return false;
+
+        bool lockAcquired = false;
         try
         {
+            await _ioLock.WaitAsync(ct);
+            lockAcquired = true;
+
+            if (_disposed)
+                return false;
+
             if (_pipe is { IsConnected: true })
                 return true;
 
             DisconnectInternal();
 
             NamedPipeClientStream? connectedPipe = null;
-            foreach (var pipeName in GetAvailableDiscordPipeNames())
+            foreach (var pipeName in _pipeNameProvider())
             {
+                if (_disposed || ct.IsCancellationRequested)
+                    return false;
+
                 var candidate = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                 try
                 {
@@ -59,15 +83,18 @@ public sealed class DiscordIpcClient : IDisposable
             }
 
             var pipe = connectedPipe;
+            var connCts = new CancellationTokenSource();
             _pipe = pipe;
+            _connectionCts = connCts;
 
             await WriteFrameInternalAsync(
+                pipe,
                 OpHandshake,
                 new DiscordHandshakePayload(1, ClientId),
                 DiscordIpcJsonContext.Default.DiscordHandshakePayload,
                 ct);
 
-            using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct, connCts.Token);
             handshakeTimeout.CancelAfter(3000);
             var frame = await ReadFrameInternalAsync(pipe, handshakeTimeout.Token);
             if (frame is null || frame.Value.Opcode == OpClose)
@@ -88,6 +115,11 @@ public sealed class DiscordIpcClient : IDisposable
 
             return true;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
+        {
+            DisconnectInternal();
+            return false;
+        }
         catch
         {
             _lastStatus = "Bağlantı hatası";
@@ -96,7 +128,10 @@ public sealed class DiscordIpcClient : IDisposable
         }
         finally
         {
-            _ioLock.Release();
+            if (lockAcquired)
+            {
+                try { _ioLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -162,30 +197,61 @@ public sealed class DiscordIpcClient : IDisposable
             ct);
     }
 
-    public async Task DisconnectAsync()
+    public Task DisconnectAsync() => DisconnectAsync(TimeSpan.FromMilliseconds(500));
+
+    public async Task DisconnectAsync(TimeSpan? lockTimeout)
     {
-        await _ioLock.WaitAsync();
+        var timeout = lockTimeout ?? TimeSpan.FromMilliseconds(500);
+        AbortActiveConnection();
+
+        bool lockAcquired = false;
         try
         {
+            lockAcquired = await _ioLock.WaitAsync(timeout);
             DisconnectInternal();
             _lastStatus = "Bağlantı kesildi";
         }
+        catch (ObjectDisposedException)
+        {
+            DisconnectInternal();
+        }
         finally
         {
-            _ioLock.Release();
+            if (lockAcquired)
+            {
+                try { _ioLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
     private async Task<bool> SendFrameSafeAsync<T>(int opcode, T payload, JsonTypeInfo<T> jsonTypeInfo, CancellationToken ct)
     {
-        await _ioLock.WaitAsync(ct);
+        if (_disposed)
+            return false;
+
+        using var writeTimeoutCts = new CancellationTokenSource(WriteTimeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, writeTimeoutCts.Token);
+
+        bool lockAcquired = false;
         try
         {
-            if (_pipe is not { IsConnected: true })
+            await _ioLock.WaitAsync(linkedCts.Token);
+            lockAcquired = true;
+
+            if (_disposed || _pipe is not { IsConnected: true } pipe)
                 return false;
 
-            await WriteFrameInternalAsync(opcode, payload, jsonTypeInfo, ct);
+            var connCts = Volatile.Read(ref _connectionCts);
+            using var frameCts = connCts is not null
+                ? CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token, connCts.Token)
+                : CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+
+            await WriteFrameInternalAsync(pipe, opcode, payload, jsonTypeInfo, frameCts.Token);
             return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return false;
         }
         catch
         {
@@ -195,22 +261,44 @@ public sealed class DiscordIpcClient : IDisposable
         }
         finally
         {
-            _ioLock.Release();
+            if (lockAcquired)
+            {
+                try { _ioLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
-    private async Task WriteFrameInternalAsync<T>(int opcode, T payload, JsonTypeInfo<T> jsonTypeInfo, CancellationToken ct)
+    private async Task WriteFrameInternalAsync<T>(NamedPipeClientStream pipe, int opcode, T payload, JsonTypeInfo<T> jsonTypeInfo, CancellationToken ct)
     {
-        if (_pipe is null) return;
-
         var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(payload, jsonTypeInfo);
         var buffer = new byte[8 + jsonBytes.Length];
         BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(0, 4), opcode);
         BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(4, 4), jsonBytes.Length);
         Buffer.BlockCopy(jsonBytes, 0, buffer, 8, jsonBytes.Length);
 
-        await _pipe.WriteAsync(buffer, ct);
-        await _pipe.FlushAsync(ct);
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var writeTask = pipe.WriteAsync(buffer, ct).AsTask();
+        var writeDelay = Task.Delay(WriteTimeout, delayCts.Token);
+        if (await Task.WhenAny(writeTask, writeDelay) != writeTask)
+        {
+            _ = writeTask.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            AbortActiveConnection();
+            throw new TimeoutException("Discord IPC write timed out.");
+        }
+        delayCts.Cancel();
+        await writeTask;
+
+        using var flushDelayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var flushTask = pipe.FlushAsync(ct);
+        var flushDelay = Task.Delay(WriteTimeout, flushDelayCts.Token);
+        if (await Task.WhenAny(flushTask, flushDelay) != flushTask)
+        {
+            _ = flushTask.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            AbortActiveConnection();
+            throw new TimeoutException("Discord IPC flush timed out.");
+        }
+        flushDelayCts.Cancel();
+        await flushTask;
     }
 
     private static async Task<(int Opcode, string Payload)?> ReadFrameInternalAsync(NamedPipeClientStream pipe, CancellationToken ct)
@@ -283,18 +371,28 @@ public sealed class DiscordIpcClient : IDisposable
 
     private async Task MarkPipeClosedAsync(NamedPipeClientStream pipe)
     {
-        await _ioLock.WaitAsync();
+        if (_disposed)
+            return;
+
+        bool lockAcquired = false;
         try
         {
+            lockAcquired = await _ioLock.WaitAsync(TimeSpan.FromMilliseconds(250));
             if (ReferenceEquals(_pipe, pipe))
             {
                 DisconnectInternal();
                 _lastStatus = "Discord kapandı";
             }
         }
+        catch (ObjectDisposedException)
+        {
+        }
         finally
         {
-            _ioLock.Release();
+            if (lockAcquired)
+            {
+                try { _ioLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -358,15 +456,30 @@ public sealed class DiscordIpcClient : IDisposable
         return null;
     }
 
-    private void DisconnectInternal()
+    private void AbortActiveConnection()
     {
-        try { _readerCts?.Cancel(); } catch { }
-        try { _readerCts?.Dispose(); } catch { }
-        _readerCts = null;
+        var connCts = Interlocked.Exchange(ref _connectionCts, null);
+        if (connCts is not null)
+        {
+            try { connCts.Cancel(); } catch { }
+            try { connCts.Dispose(); } catch { }
+        }
 
-        try { _pipe?.Dispose(); } catch { }
-        _pipe = null;
+        var readerCts = Interlocked.Exchange(ref _readerCts, null);
+        if (readerCts is not null)
+        {
+            try { readerCts.Cancel(); } catch { }
+            try { readerCts.Dispose(); } catch { }
+        }
+
+        var pipe = Interlocked.Exchange(ref _pipe, null);
+        if (pipe is not null)
+        {
+            try { pipe.Dispose(); } catch { }
+        }
     }
+
+    private void DisconnectInternal() => AbortActiveConnection();
 
     internal static string ClampDiscordText(string? value, string fallback)
     {
@@ -385,7 +498,14 @@ public sealed class DiscordIpcClient : IDisposable
 
     public void Dispose()
     {
-        DisconnectInternal();
-        _ioLock.Dispose();
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        AbortActiveConnection();
+        if (_ioLock.Wait(TimeSpan.FromMilliseconds(250)))
+        {
+            _ioLock.Dispose();
+        }
     }
 }

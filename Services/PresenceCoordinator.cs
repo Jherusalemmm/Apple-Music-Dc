@@ -12,7 +12,9 @@ public sealed class PresenceCoordinator : IDisposable
     private const int PollIntervalMs = 2000;
 
     private readonly ItunesArtworkService _itunes = new();
-    private readonly DiscordIpcClient _discord = new();
+    private readonly DiscordIpcClient _discord;
+    private readonly bool _ownsDiscord;
+    private readonly Func<CancellationToken, Task<TrackInfo?>> _trackDetector;
 
     private volatile AppSettings _settings;
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
@@ -27,8 +29,27 @@ public sealed class PresenceCoordinator : IDisposable
     public CoordinatorState LatestState { get; private set; }
 
     public PresenceCoordinator(AppSettings initialSettings)
+        : this(initialSettings, null, null)
+    {
+    }
+
+    internal PresenceCoordinator(
+        AppSettings initialSettings,
+        Func<CancellationToken, Task<TrackInfo?>>? trackDetector,
+        DiscordIpcClient? discordClient)
     {
         _settings = CloneSettings(initialSettings);
+        _trackDetector = trackDetector ?? AppleMusicDetector.GetCurrentTrackAsync;
+        if (discordClient is not null)
+        {
+            _discord = discordClient;
+            _ownsDiscord = false;
+        }
+        else
+        {
+            _discord = new DiscordIpcClient();
+            _ownsDiscord = true;
+        }
         LatestState = new CoordinatorState(null, false, "Başlatılıyor...");
     }
 
@@ -53,24 +74,59 @@ public sealed class PresenceCoordinator : IDisposable
         }
     }
 
-    public async Task StopAsync()
+    public Task StopAsync() => StopAsync(TimeSpan.FromSeconds(2));
+
+    public async Task StopAsync(TimeSpan? timeout)
     {
+        var totalBudget = timeout ?? TimeSpan.FromSeconds(2);
+        var loopBudget = TimeSpan.FromMilliseconds(Math.Clamp(totalBudget.TotalMilliseconds * 0.5, 100, 1000));
+        var clearBudget = TimeSpan.FromMilliseconds(Math.Clamp(totalBudget.TotalMilliseconds * 0.35, 100, 750));
+        var disconnectBudget = TimeSpan.FromMilliseconds(Math.Clamp(totalBudget.TotalMilliseconds * 0.25, 100, 500));
+
         if (_cts is not null)
         {
-            _cts.Cancel();
+            try { _cts.Cancel(); } catch { }
+            try
+            {
+                if (_wakeSignal.CurrentCount == 0)
+                    _wakeSignal.Release();
+            }
+            catch { }
+
             if (_loopTask is not null)
             {
-                try { await _loopTask; } catch { }
+                try
+                {
+                    using var loopDelayCts = new CancellationTokenSource();
+                    var delayTask = Task.Delay(loopBudget, loopDelayCts.Token);
+                    var finished = await Task.WhenAny(_loopTask, delayTask);
+                    if (finished == _loopTask)
+                    {
+                        loopDelayCts.Cancel();
+                        await _loopTask;
+                    }
+                }
+                catch { }
             }
-            _cts.Dispose();
+
+            try { _cts.Dispose(); } catch { }
             _cts = null;
             _loopTask = null;
         }
 
         try
         {
-            await _discord.ClearActivityAsync();
-            await _discord.DisconnectAsync();
+            if (_discord.IsConnected)
+            {
+                using var clearCts = new CancellationTokenSource(clearBudget);
+                _ = await _discord.ClearActivityAsync(clearCts.Token);
+            }
+        }
+        catch { }
+
+        try
+        {
+            await _discord.DisconnectAsync(disconnectBudget);
         }
         catch { }
     }
@@ -121,7 +177,7 @@ public sealed class PresenceCoordinator : IDisposable
             return;
         }
 
-        var track = await AppleMusicDetector.GetCurrentTrackAsync(ct);
+        var track = await _trackDetector(ct);
 
         if (track is { HasTrack: true, IsPlaying: true })
         {
@@ -227,9 +283,15 @@ public sealed class PresenceCoordinator : IDisposable
     public void Dispose()
     {
         try { _cts?.Cancel(); } catch { }
-        _cts?.Dispose();
-        _wakeSignal.Dispose();
-        _discord.Dispose();
+        try { _cts?.Dispose(); } catch { }
+        _cts = null;
+        if (_wakeSignal.CurrentCount == 0)
+        {
+            try { _wakeSignal.Release(); } catch { }
+        }
+        try { _wakeSignal.Dispose(); } catch { }
+        if (_ownsDiscord)
+            _discord.Dispose();
         _itunes.Dispose();
     }
 }
