@@ -299,12 +299,12 @@ void CheckEqual<T>(string name, T actual, T expected)
         }
 
         string csprojText = File.ReadAllText(Path.Combine(repoRoot, "AppleMusicDC.csproj"));
-        Check("Version parity: csproj Version 1.0.0", csprojText.Contains("<Version>1.0.0</Version>", StringComparison.Ordinal));
-        Check("Version parity: csproj FileVersion 1.0.0.0", csprojText.Contains("<FileVersion>1.0.0.0</FileVersion>", StringComparison.Ordinal));
+        Check("Version parity: csproj Version 1.0.1", csprojText.Contains("<Version>1.0.1</Version>", StringComparison.Ordinal));
+        Check("Version parity: csproj FileVersion 1.0.1.0", csprojText.Contains("<FileVersion>1.0.1.0</FileVersion>", StringComparison.Ordinal));
 
         string plistText = File.ReadAllText(Path.Combine(repoRoot, "macos", "Info.plist"));
-        Check("Version parity: Info.plist CFBundleShortVersionString 1.0.0", plistText.Contains("<key>CFBundleShortVersionString</key>\n    <string>1.0.0</string>", StringComparison.Ordinal));
-        Check("Version parity: Info.plist CFBundleVersion 1.0.0", plistText.Contains("<key>CFBundleVersion</key>\n    <string>1.0.0</string>", StringComparison.Ordinal));
+        Check("Version parity: Info.plist CFBundleShortVersionString 1.0.1", plistText.Contains("<key>CFBundleShortVersionString</key>\n    <string>1.0.1</string>", StringComparison.Ordinal));
+        Check("Version parity: Info.plist CFBundleVersion 1.0.1", plistText.Contains("<key>CFBundleVersion</key>\n    <string>1.0.1</string>", StringComparison.Ordinal));
 
         string swiftIpcText = File.ReadAllText(Path.Combine(repoRoot, "macos", "Sources", "DiscordIpcClient.swift"));
         Check("macOS parity: DiscordIpcClient.extractUsername trims whitespace", swiftIpcText.Contains("trimmingCharacters(in: .whitespacesAndNewlines)", StringComparison.Ordinal));

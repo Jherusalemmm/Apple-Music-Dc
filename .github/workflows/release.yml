@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
       purge_old_releases:
         description: 'Delete all existing GitHub releases before creating this release'
         required: false
@@ -54,7 +54,7 @@ jobs:
             fi
           done < <(gh api --paginate "repos/$REPO/releases" --jq '.[] | "\(.id)\t\(.tag_name // "")\t\(.draft)"')
 
-          NOTES=$'### Windows\n- **Standart (Arayüzlü):** `AppleMusicDC-Windows.exe` (Windows 10/11 x64 — .NET 11 Desktop Runtime gerektirir)\n- **Native AOT (Düşük RAM, Yalnızca Tepsi):** `AppleMusicDC-Windows-NativeAOT.exe` (Ek runtime gerektirmez)\n- **Rust (Minimum Kaynak, Yalnızca Tepsi):** `AppleMusicDC-Windows-Rust.exe` (Ek runtime gerektirmez)\n\n### macOS\n- **İndir:** `AppleMusicDC-macOS.zip` (macOS 13+ Universal — Apple Silicon & Intel)\n- Zip içindeki `AppleMusicDC.app` uygulamasını çalıştırın (ilk açılışta sağ tık > **Aç** ile onaylayıp Music iznini verin).'
+          NOTES=$'### Düzeltmeler\n- **Kapanış kararlılığı:** Discord IPC, UI Automation ve koordinatör kapanışına sınırlı zaman aşımı eklendi; `SessionEnding` / `WM_ENDSESSION` desteği ve güvenli `ReleaseMutex` temizliği sağlandı.\n- **Otomatik başlatma:** Normal ayar kayıtları başlangıç kaydından ayrıldı (Görev Yöneticisi / Sistem Ayarları değişiklikleri artık ezilmez); tırnaksız boşluklu yol ayrıştırma, kanonikleştirme ve `StartupApproved\\Run` (`0x02`/`0x06`) doğrulaması düzeltildi.\n- **macOS paritesi:** `DiscordIpcClient` üzerinde sınırlı `shutdown(timeoutSeconds:)` ve boşluk kırpmalı `extractUsername`, `SMAppService` `.requiresApproval` kaldırma ve canlı durum senkronizasyonu eklendi.\n\n### Windows\n- **Standart (Arayüzlü):** `AppleMusicDC-Windows.exe` (Windows 10/11 x64 — .NET 11 Desktop Runtime gerektirir)\n- **Native AOT (Düşük RAM, Yalnızca Tepsi):** `AppleMusicDC-Windows-NativeAOT.exe` (Ek runtime gerektirmez)\n- **Rust (Minimum Kaynak, Yalnızca Tepsi):** `AppleMusicDC-Windows-Rust.exe` (Ek runtime gerektirmez)\n\n### macOS\n- **İndir:** `AppleMusicDC-macOS.zip` (macOS 13+ Universal — Apple Silicon & Intel)\n- Zip içindeki `AppleMusicDC.app` uygulamasını çalıştırın (ilk açılışta sağ tık > **Aç** ile onaylayıp Music iznini verin).'
           gh release create "$TAG" --repo "$REPO" --title "AppleMusicDC $TAG" --notes "$NOTES"
 
   release-windows:
@@ -146,7 +146,7 @@ jobs:
 
   release-macos:
     needs: prepare-release
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:

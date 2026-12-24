@@ -9,8 +9,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>AppleMusicDC</AssemblyName>
     <RootNamespace>AppleMusicDC</RootNamespace>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.0.1</Version>
+    <FileVersion>1.0.1.0</FileVersion>
     <Product>AppleMusicDC</Product>
     <Description>Apple Music Discord Rich Presence</Description>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
