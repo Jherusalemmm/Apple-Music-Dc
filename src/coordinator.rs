@@ -12,6 +12,7 @@ struct SharedControl {
     settings: AppSettings,
     force_refresh: bool,
     stop_requested: bool,
+    stopped: bool,
     latest_state: CoordinatorState,
 }
 
@@ -31,6 +32,7 @@ impl PresenceCoordinator {
             settings: initial_settings,
             force_refresh: false,
             stop_requested: false,
+            stopped: false,
             latest_state: CoordinatorState::default(),
         }));
         let wake = Arc::new(Condvar::new());
@@ -83,6 +85,10 @@ impl PresenceCoordinator {
 
             let _ = discord_thread.clear_activity();
             discord_thread.disconnect();
+            if let Ok(mut guard) = ctrl_thread.lock() {
+                guard.stopped = true;
+            }
+            wake_thread.notify_all();
         });
 
         Self {
@@ -109,13 +115,34 @@ impl PresenceCoordinator {
     }
 
     pub fn stop(&mut self) {
-        if let Ok(mut guard) = self.control.lock() {
+        if self.worker.is_none() {
+            return;
+        }
+
+        let finished = if let Ok(mut guard) = self.control.lock() {
             guard.stop_requested = true;
             self.wake.notify_all();
-        }
+            let (guard, _) = self
+                .wake
+                .wait_timeout_while(guard, Duration::from_millis(1500), |g| !g.stopped)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.stopped
+        } else {
+            false
+        };
+
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            if finished {
+                let _ = handle.join();
+            } else {
+                drop(handle);
+            }
         }
+
+        if self.discord.is_connected() {
+            let _ = self.discord.clear_activity();
+        }
+        self.discord.disconnect();
     }
 }
 
@@ -124,6 +151,13 @@ impl Drop for PresenceCoordinator {
         self.stop();
         self.discord.disconnect();
     }
+}
+
+fn is_stop_requested(control: &Arc<Mutex<SharedControl>>) -> bool {
+    control
+        .lock()
+        .map(|g| g.stop_requested)
+        .unwrap_or(true)
 }
 
 fn tick(
@@ -146,6 +180,9 @@ fn tick(
     }
 
     let mut track = smtc::get_current_track();
+    if is_stop_requested(control) {
+        return;
+    }
 
     if let Some(ref mut t) = track {
         if t.has_track() && t.is_playing {
@@ -155,6 +192,9 @@ fn tick(
                 None
             };
             let meta = itunes.lookup(&t.title, &t.artist, &t.album, expected);
+            if is_stop_requested(control) {
+                return;
+            }
             let duration = if t.duration_secs > 0.0 {
                 t.duration_secs
             } else {

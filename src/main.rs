@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
-    INFINITE,
+    CreateEventW, CreateMutexW, OpenEventW, ReleaseMutex, SetEvent, WaitForMultipleObjects,
+    EVENT_MODIFY_STATE, INFINITE,
 };
 
 fn main() {
@@ -58,9 +58,12 @@ fn main() {
     let svc_for_cmd = Arc::clone(&settings_service);
     let settings_for_cmd = Arc::clone(&settings_state);
 
+    let svc_for_query = Arc::clone(&settings_service);
+
     let tray = TrayIconManager::new(
         initial_settings.enabled,
         initial_settings.start_with_windows,
+        move || svc_for_query.is_startup_enabled(),
         move |cmd| match cmd {
             TrayCommand::ToggleEnabled => {
                 let updated = {
@@ -68,7 +71,7 @@ fn main() {
                         return;
                     };
                     s.enabled = !s.enabled;
-                    svc_for_cmd.save(&s);
+                    let _ = svc_for_cmd.save(&s, false);
                     s.clone()
                 };
                 let state = coord_for_cmd
@@ -93,10 +96,11 @@ fn main() {
                         return;
                     };
                     s.start_with_windows = !s.start_with_windows;
-                    svc_for_cmd.save(&s);
-                    let synced = svc_for_cmd.load();
-                    *s = synced.clone();
-                    synced
+                    let applied = svc_for_cmd.save(&s, true);
+                    if !applied {
+                        s.start_with_windows = svc_for_cmd.is_startup_enabled();
+                    }
+                    s.clone()
                 };
                 let state = coord_for_cmd
                     .lock()
@@ -192,6 +196,7 @@ fn main() {
     }
 
     unsafe {
+        let _ = ReleaseMutex(mutex_handle);
         let _ = CloseHandle(mutex_handle);
     }
 }

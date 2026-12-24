@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -160,7 +160,7 @@ impl DiscordIpcClient {
             return false;
         };
 
-        if !write_overlapped(handle, &handshake_bytes) {
+        if !write_overlapped(handle, stop_event, &handshake_bytes) {
             unsafe {
                 let _ = CloseHandle(handle);
                 let _ = CloseHandle(stop_event);
@@ -348,17 +348,17 @@ impl DiscordIpcClient {
             Err(_) => return false,
         };
 
-        let handle = {
+        let (handle, stop_event) = {
             let Ok(g) = self.inner.lock() else {
                 return false;
             };
             let Some(conn) = g.conn.as_ref() else {
                 return false;
             };
-            conn.handle
+            (conn.handle, conn.stop_event)
         };
 
-        if write_overlapped(handle, &bytes) {
+        if write_overlapped(handle, stop_event, &bytes) {
             return true;
         }
 
@@ -399,7 +399,7 @@ fn background_read_loop(
         if opcode == OP_PING {
             if let Ok(bytes) = serialize_frame(OP_PONG, &EmptyPayload {}) {
                 if let Ok(_guard) = write_lock.lock() {
-                    let _ = write_overlapped(handle, &bytes);
+                    let _ = write_overlapped(handle, stop_event, &bytes);
                 }
             }
         } else if opcode == OP_FRAME {
@@ -519,7 +519,7 @@ fn open_overlapped_pipe(path: &str) -> Option<(HANDLE, HANDLE)> {
     }
 }
 
-fn write_overlapped(handle: HANDLE, data: &[u8]) -> bool {
+fn write_overlapped(handle: HANDLE, stop_event: HANDLE, data: &[u8]) -> bool {
     unsafe {
         let Ok(event) = CreateEventW(None, true, false, PCWSTR::null()) else {
             return false;
@@ -544,7 +544,8 @@ fn write_overlapped(handle: HANDLE, data: &[u8]) -> bool {
                     ok = false;
                     break;
                 }
-                if WaitForSingleObject(event, 3000) != WAIT_OBJECT_0 {
+                let handles = [event, stop_event];
+                if WaitForMultipleObjects(&handles, false, 2000) != WAIT_OBJECT_0 {
                     let _ = CancelIoEx(handle, Some(&ov));
                     ok = false;
                     break;

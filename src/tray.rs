@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TrackPopupMenuEx, TranslateMessage, UnregisterClassW, HICON, IDI_APPLICATION, MF_CHECKED,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WM_ENDSESSION, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 const WM_CALLBACK: u32 = WM_APP + 1;
@@ -55,6 +55,7 @@ struct TrayShared {
     icon_added: AtomicBool,
     disposed: AtomicBool,
     snapshot: Mutex<Snapshot>,
+    query_startup: Box<dyn Fn() -> bool + Send + Sync>,
     on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
 }
 
@@ -176,6 +177,7 @@ impl TrayIconManager {
     pub fn new(
         initial_enabled: bool,
         initial_start_with_windows: bool,
+        query_startup: impl Fn() -> bool + Send + Sync + 'static,
         on_command: impl Fn(TrayCommand) + Send + Sync + 'static,
     ) -> Option<Self> {
         unsafe {
@@ -225,6 +227,7 @@ impl TrayIconManager {
                     enabled: initial_enabled,
                     start_with_windows: initial_start_with_windows,
                 }),
+                query_startup: Box::new(query_startup),
                 on_command: Box::new(on_command),
             });
 
@@ -353,6 +356,11 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             return LRESULT(0);
         }
+
+        if msg == WM_ENDSESSION && wparam.0 != 0 {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -423,8 +431,16 @@ fn create_notify_data(shared: &TrayShared, flags: NOTIFY_ICON_DATA_FLAGS) -> NOT
 }
 
 fn show_context_menu(shared: &TrayShared, hwnd: HWND) {
+    if shared.disposed.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let live_startup = (shared.query_startup)();
     let (status_line, enabled, start_with_windows) = match shared.snapshot.lock() {
-        Ok(s) => (s.status_line.clone(), s.enabled, s.start_with_windows),
+        Ok(mut s) => {
+            s.start_with_windows = live_startup;
+            (s.status_line.clone(), s.enabled, s.start_with_windows)
+        }
         Err(_) => return,
     };
 
