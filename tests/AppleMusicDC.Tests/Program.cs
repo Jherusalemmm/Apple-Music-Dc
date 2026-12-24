@@ -229,16 +229,23 @@ void CheckEqual<T>(string name, T actual, T expected)
     CheckEqual("ShouldPushUpdate duration resolved from zero", PresenceCoordinator.ShouldPushUpdate(t1 with { Duration = TimeSpan.Zero, HasRealTimeline = false }, t1), true);
 }
 
-// 6. SettingsService.ExtractExePathFromRunValue, StartupApproved & Atomic Save/Load
+// 6. SettingsService.ExtractExePathFromRunValue, StartupApproved, Canonical & Atomic Save/Load
 {
     CheckEqual("ExtractExePath quoted", SettingsService.ExtractExePathFromRunValue("\"C:\\Program Files\\AppleMusicDC\\AppleMusicDC.exe\" --minimized"), @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe");
+    CheckEqual("ExtractExePath unquoted spaces with arg", SettingsService.ExtractExePathFromRunValue(@"C:\Program Files\AppleMusicDC\AppleMusicDC.exe --minimized"), @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe");
     CheckEqual("ExtractExePath unquoted with arg", SettingsService.ExtractExePathFromRunValue(@"C:\App\AppleMusicDC.exe --minimized"), @"C:\App\AppleMusicDC.exe");
     CheckEqual("ExtractExePath bare", SettingsService.ExtractExePathFromRunValue(@"C:\App\AppleMusicDC.exe"), @"C:\App\AppleMusicDC.exe");
+
+    CheckEqual("IsCanonicalRunValue quoted exact", SettingsService.IsCanonicalRunValue("\"C:\\Program Files\\AppleMusicDC\\AppleMusicDC.exe\"", @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe"), true);
+    CheckEqual("IsCanonicalRunValue unquoted rejected", SettingsService.IsCanonicalRunValue(@"C:\Program Files\AppleMusicDC\AppleMusicDC.exe", @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe"), false);
+    CheckEqual("IsCanonicalRunValue minimized arg rejected", SettingsService.IsCanonicalRunValue("\"C:\\Program Files\\AppleMusicDC\\AppleMusicDC.exe\" --minimized", @"C:\Program Files\AppleMusicDC\AppleMusicDC.exe"), false);
 
     CheckEqual("StartupApproved 0x02 enabled", SettingsService.IsStartupApprovedDisabled([0x02, 0x00]), false);
     CheckEqual("StartupApproved 0x03 disabled", SettingsService.IsStartupApprovedDisabled([0x03, 0x00]), true);
     CheckEqual("StartupApproved 0x06 enabled", SettingsService.IsStartupApprovedDisabled([0x06, 0x00]), false);
     CheckEqual("StartupApproved 0x07 disabled", SettingsService.IsStartupApprovedDisabled([0x07, 0x00]), true);
+    CheckEqual("StartupApproved 0x01 disabled", SettingsService.IsStartupApprovedDisabled([0x01, 0x00]), true);
+    CheckEqual("StartupApproved 0x00 not enabled", SettingsService.IsStartupApprovedDisabled([0x00, 0x00]), true);
     CheckEqual("StartupApproved null", SettingsService.IsStartupApprovedDisabled(null), false);
     CheckEqual("StartupApproved empty", SettingsService.IsStartupApprovedDisabled([]), false);
 
@@ -248,7 +255,7 @@ void CheckEqual<T>(string name, T actual, T expected)
         string tempSettingsFile = Path.Combine(tempDir, "settings.json");
         var svc = new SettingsService(tempSettingsFile);
         var saved = new AppSettings { Enabled = false, StartWithWindows = true, StartMinimized = true };
-        svc.Save(saved);
+        CheckEqual("Settings Save returns true", svc.Save(saved, applyStartup: false), true);
         Check("Atomic Save removes .tmp", !File.Exists(tempSettingsFile + ".tmp"));
         var loaded = svc.Load();
         CheckEqual("Settings round-trip Enabled", loaded.Enabled, false);
@@ -267,7 +274,12 @@ void CheckEqual<T>(string name, T actual, T expected)
     await RunDiscordMockIpcTestAsync();
 }
 
-// 8. macOS LF Hygiene Check
+// 7b. Bounded Shutdown & Hung Probe Tests
+{
+    await RunBoundedShutdownTestsAsync();
+}
+
+// 8. macOS LF Hygiene & Parity Check
 {
     var repoRoot = FindRepoRoot();
     Check("Locate AppleMusicDC repo root", repoRoot is not null);
@@ -293,6 +305,13 @@ void CheckEqual<T>(string name, T actual, T expected)
         string plistText = File.ReadAllText(Path.Combine(repoRoot, "macos", "Info.plist"));
         Check("Version parity: Info.plist CFBundleShortVersionString 1.0.0", plistText.Contains("<key>CFBundleShortVersionString</key>\n    <string>1.0.0</string>", StringComparison.Ordinal));
         Check("Version parity: Info.plist CFBundleVersion 1.0.0", plistText.Contains("<key>CFBundleVersion</key>\n    <string>1.0.0</string>", StringComparison.Ordinal));
+
+        string swiftIpcText = File.ReadAllText(Path.Combine(repoRoot, "macos", "Sources", "DiscordIpcClient.swift"));
+        Check("macOS parity: DiscordIpcClient.extractUsername trims whitespace", swiftIpcText.Contains("trimmingCharacters(in: .whitespacesAndNewlines)", StringComparison.Ordinal));
+        Check("macOS parity: DiscordIpcClient has bounded shutdown()", swiftIpcText.Contains("func shutdown(timeoutSeconds:", StringComparison.Ordinal));
+
+        string swiftSettingsText = File.ReadAllText(Path.Combine(repoRoot, "macos", "Sources", "SettingsService.swift"));
+        Check("macOS parity: SettingsService unregisters .requiresApproval", swiftSettingsText.Contains(".requiresApproval", StringComparison.Ordinal));
     }
 }
 
@@ -412,6 +431,97 @@ async Task RunDiscordMockIpcTestAsync()
     CheckEqual("IPC server saw Listening type=2", setActivityType, 2);
     CheckEqual("IPC server saw track details", setActivityDetails, "Dudu");
     Check("IPC server saw null activity on Clear", clearedActivityIsNull);
+}
+
+async Task RunBoundedShutdownTestsAsync()
+{
+    // 1. Stalled pipe shutdown completes promptly
+    string stalledPipe = $"applemusicdc-stall-{Guid.NewGuid():N}";
+    using var stallServerCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    using var stallServer = new NamedPipeServerStream(
+        stalledPipe,
+        PipeDirection.InOut,
+        1,
+        PipeTransmissionMode.Byte,
+        PipeOptions.Asynchronous);
+
+    var serverAccept = Task.Run(async () =>
+    {
+        await stallServer.WaitForConnectionAsync(stallServerCts.Token);
+        _ = await ReadPipeFrameAsync(stallServer, stallServerCts.Token);
+        await WritePipeFrameAsync(stallServer, 1, """{"cmd":"DISPATCH","evt":"READY","data":{"user":{"username":"stalltest"}}}""", stallServerCts.Token);
+        // Stop reading to simulate a frozen Discord instance
+        try { await Task.Delay(Timeout.Infinite, stallServerCts.Token); } catch { }
+    }, stallServerCts.Token);
+
+    using (var stalledClient = new DiscordIpcClient(() => [stalledPipe]) { WriteTimeout = TimeSpan.FromMilliseconds(300) })
+    {
+        bool connected = await stalledClient.ConnectAsync(stallServerCts.Token);
+        Check("Stalled-pipe ConnectAsync", connected);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var clearCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        _ = await stalledClient.ClearActivityAsync(clearCts.Token);
+        await stalledClient.DisconnectAsync(TimeSpan.FromMilliseconds(300));
+        sw.Stop();
+
+        Check("Stalled-pipe shutdown bounded < 2500ms", sw.ElapsedMilliseconds < 2500, $"elapsed={sw.ElapsedMilliseconds}ms");
+        CheckEqual("Stalled-pipe client disconnected", stalledClient.IsConnected, false);
+    }
+    stallServerCts.Cancel();
+    try { await serverAccept; } catch { }
+
+    // 2. PresenceCoordinator.StopAsync bounds a hung detector
+    using var releaseDetector = new ManualResetEventSlim(false);
+    using var dummyDiscord = new DiscordIpcClient(() => []);
+    using (var coord = new PresenceCoordinator(
+        new AppSettings { Enabled = true },
+        async _ =>
+        {
+            await Task.Run(() => releaseDetector.Wait(TimeSpan.FromSeconds(5)));
+            return null;
+        },
+        dummyDiscord))
+    {
+        coord.Start();
+        await Task.Delay(120);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await coord.StopAsync(TimeSpan.FromMilliseconds(800));
+        sw.Stop();
+        Check("Coordinator.StopAsync bounded against hung detector < 2500ms", sw.ElapsedMilliseconds < 2500, $"elapsed={sw.ElapsedMilliseconds}ms");
+    }
+    releaseDetector.Set();
+
+    // 3. AppleMusicDetector.RunUiAutomationBoundedAsync enforces timeout and single-flight gate
+    using var releaseGate = new ManualResetEventSlim(false);
+    var firstTask = AppleMusicDetector.RunUiAutomationBoundedAsync<string>(() =>
+    {
+        releaseGate.Wait(TimeSpan.FromSeconds(3));
+        return "done";
+    }, TimeSpan.FromMilliseconds(120));
+
+    await Task.Delay(30);
+    int secondInvoked = 0;
+    var secondResult = await AppleMusicDetector.RunUiAutomationBoundedAsync<string>(() =>
+    {
+        Interlocked.Increment(ref secondInvoked);
+        return "overlap";
+    }, TimeSpan.FromMilliseconds(120));
+    var firstResult = await firstTask;
+
+    CheckEqual("RunUiAutomationBoundedAsync times out returning null", firstResult, null);
+    Check("RunUiAutomationBoundedAsync single-flight skips overlap", secondResult is null && secondInvoked == 0, $"invoked={secondInvoked}");
+
+    releaseGate.Set();
+    string? recovered = null;
+    for (int i = 0; i < 20; i++)
+    {
+        recovered = await AppleMusicDetector.RunUiAutomationBoundedAsync(() => "ok", TimeSpan.FromMilliseconds(500));
+        if (recovered == "ok")
+            break;
+        await Task.Delay(50);
+    }
+    CheckEqual("RunUiAutomationBoundedAsync recovers after hung probe exits", recovered, "ok");
 }
 
 static async Task WritePipeFrameAsync(Stream stream, int opcode, string json, CancellationToken ct)

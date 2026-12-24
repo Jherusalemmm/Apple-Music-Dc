@@ -108,6 +108,15 @@ public partial class MainWindow : Window
         _isLoadingUi = false;
     }
 
+    public void SyncStartupStateFromSystem()
+    {
+        bool actualStartup = _settingsService.IsStartupEnabled();
+        _settings.StartWithWindows = actualStartup;
+        _isLoadingUi = true;
+        StartWithWindowsCheck.IsChecked = actualStartup;
+        _isLoadingUi = false;
+    }
+
     public void UpdateState(CoordinatorState state)
     {
         _currentTrack = state.CurrentTrack;
@@ -217,11 +226,15 @@ public partial class MainWindow : Window
     {
         if (_isLoadingUi) return;
 
+        bool startupChanged = ReferenceEquals(sender, StartWithWindowsCheck);
         _settings.Enabled = EnabledCheck.IsChecked == true;
         _settings.StartWithWindows = StartWithWindowsCheck.IsChecked == true;
         _settings.StartMinimized = StartMinimizedCheck.IsChecked == true;
 
-        _settingsService.Save(_settings);
+        bool applied = _settingsService.Save(_settings, applyStartup: startupChanged);
+        if (startupChanged && !applied)
+            SyncStartupStateFromSystem();
+
         _onSaved(_settings);
         _coordinator.UpdateSettings(_settings);
     }

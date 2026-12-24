@@ -168,6 +168,9 @@ public sealed class TrayIconManager : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (_disposed)
+            return IntPtr.Zero;
+
         if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
         {
             _iconAdded = false;
@@ -196,6 +199,9 @@ public sealed class TrayIconManager : IDisposable
 
     private void ShowContextMenu()
     {
+        if (_disposed)
+            return;
+
         var menu = CreatePopupMenu();
         if (menu == IntPtr.Zero) return;
 

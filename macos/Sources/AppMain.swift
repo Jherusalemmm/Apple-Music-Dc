@@ -34,16 +34,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private var statusItem: NSStatusItem!
     private var toggleMenuItem: NSMenuItem!
+    private var lastKnownStartAtLogin = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let initialSettings = settingsService.load()
+        lastKnownStartAtLogin = initialSettings.startAtLogin
         viewModel = AppViewModel(settings: initialSettings)
         coordinator = PresenceCoordinator(initialSettings: initialSettings)
 
         viewModel.onSettingsChanged = { [weak self] updated in
             guard let self else { return }
-            self.settingsService.save(updated)
-            self.coordinator.updateSettings(updated)
+            let loginItemChanged = updated.startAtLogin != self.lastKnownStartAtLogin
+            self.settingsService.save(updated, applyLoginItem: loginItemChanged)
+            if loginItemChanged {
+                let actualLogin = self.settingsService.isLoginItemEnabled()
+                self.lastKnownStartAtLogin = actualLogin
+                if self.viewModel.settings.startAtLogin != actualLogin {
+                    self.viewModel.settings.startAtLogin = actualLogin
+                }
+            }
+            self.coordinator.updateSettings(self.viewModel.settings)
             self.updateMenuState()
         }
 
@@ -141,6 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func showMainWindow() {
         NSApp.setActivationPolicy(.regular)
 
+        let actualLogin = settingsService.isLoginItemEnabled()
+        lastKnownStartAtLogin = actualLogin
+        if viewModel.settings.startAtLogin != actualLogin {
+            viewModel.settings.startAtLogin = actualLogin
+        }
+
         if window == nil {
             let hosting = NSHostingView(rootView: MainWindowView(viewModel: viewModel))
             let fit = hosting.fittingSize
@@ -174,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func handleToggleEnabled() {
         viewModel.settings.enabled.toggle()
-        settingsService.save(viewModel.settings)
+        settingsService.save(viewModel.settings, applyLoginItem: false)
         coordinator.updateSettings(viewModel.settings)
         updateMenuState()
     }

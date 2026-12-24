@@ -21,26 +21,29 @@ final class SettingsService {
         return AppSettings(enabled: true, startAtLogin: isLoginItemEnabled(), startMinimized: false)
     }
 
-    func save(_ settings: AppSettings) {
+    func isLoginItemEnabled() -> Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    func save(_ settings: AppSettings, applyLoginItem: Bool = false) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(settings) {
             try? data.write(to: fileURL, options: .atomic)
         }
-        applyLoginItem(settings.startAtLogin)
+        if applyLoginItem {
+            applyLoginItemSetting(settings.startAtLogin)
+        }
     }
 
-    private func isLoginItemEnabled() -> Bool {
-        SMAppService.mainApp.status == .enabled
-    }
-
-    private func applyLoginItem(_ enable: Bool) {
+    private func applyLoginItemSetting(_ enable: Bool) {
+        let status = SMAppService.mainApp.status
         if enable {
-            if SMAppService.mainApp.status != .enabled {
+            if status != .enabled {
                 try? SMAppService.mainApp.register()
             }
         } else {
-            if SMAppService.mainApp.status == .enabled {
+            if status == .enabled || status == .requiresApproval {
                 try? SMAppService.mainApp.unregister()
             }
         }

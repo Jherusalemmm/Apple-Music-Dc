@@ -11,6 +11,9 @@ public static class AppleMusicDetector
     private static readonly Guid SessionManagerStaticsIid = new("2050c4ee-11a0-57de-aed7-c97c70338245");
     private static readonly Guid AsyncInfoIid = new("00000036-0000-0000-c000-000000000046");
 
+    private static readonly TimeSpan UiAutomationTimeout = TimeSpan.FromMilliseconds(1500);
+    private static int _uiaProbeInFlight;
+
     [ThreadStatic]
     private static bool _roInitialized;
 
@@ -31,7 +34,10 @@ public static class AppleMusicDetector
         {
             if (smtcTrack.Duration <= TimeSpan.Zero)
             {
-                var timeline = TryReadTimelineFromUiAutomation();
+                var timeline = await RunUiAutomationBoundedAsync(
+                    () => TryReadTimelineFromUiAutomation(),
+                    UiAutomationTimeout,
+                    ct);
                 if (timeline is not null)
                 {
                     smtcTrack = smtcTrack with
@@ -47,7 +53,47 @@ public static class AppleMusicDetector
             return smtcTrack;
         }
 
-        return TryReadFullTrackFromUiAutomation();
+        return await RunUiAutomationBoundedAsync(
+            () => TryReadFullTrackFromUiAutomation(),
+            UiAutomationTimeout,
+            ct);
+    }
+
+    internal static async Task<T?> RunUiAutomationBoundedAsync<T>(
+        Func<T?> action,
+        TimeSpan timeout,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return default;
+
+        if (Interlocked.CompareExchange(ref _uiaProbeInFlight, 1, 0) != 0)
+            return default;
+
+        var task = Task.Run<T?>(() =>
+        {
+            try
+            {
+                return action();
+            }
+            catch
+            {
+                return default;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _uiaProbeInFlight, 0);
+            }
+        });
+
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var delayTask = Task.Delay(timeout, delayCts.Token);
+        var completed = await Task.WhenAny(task, delayTask);
+        if (completed != task)
+            return default;
+
+        delayCts.Cancel();
+        return await task;
     }
 
     private static async Task<TrackInfo?> ReadFromSmtcAsync(CancellationToken ct)
@@ -364,12 +410,14 @@ public static class AppleMusicDetector
 
     private static (TimeSpan Position, TimeSpan Duration)? TryReadTimelineFromUiAutomation()
     {
+        var root = GetAppleMusicWindow();
+        return root is null ? null : TryReadTimelineFromUiAutomation(root);
+    }
+
+    private static (TimeSpan Position, TimeSpan Duration)? TryReadTimelineFromUiAutomation(AutomationElement root)
+    {
         try
         {
-            var root = GetAppleMusicWindow();
-            if (root is null)
-                return null;
-
             var scrubber = root.FindFirst(
                 TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.AutomationIdProperty, "LCDScrubber"));
@@ -466,7 +514,7 @@ public static class AppleMusicDetector
                          || btnName.Contains("Duraklat", StringComparison.OrdinalIgnoreCase);
             }
 
-            var timeline = TryReadTimelineFromUiAutomation();
+            var timeline = TryReadTimelineFromUiAutomation(root);
 
             return new TrackInfo
             {

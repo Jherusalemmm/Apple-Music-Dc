@@ -9,6 +9,7 @@ public sealed partial class App : Application, IDisposable
     private const string ShowWindowEventName = "AppleMusicDC_ShowWindow";
 
     private Mutex? _singleInstanceMutex;
+    private bool _ownsMutex;
     private EventWaitHandle? _showWindowEvent;
     private RegisteredWaitHandle? _showWindowWait;
     private SettingsService _settingsService = null!;
@@ -42,6 +43,7 @@ public sealed partial class App : Application, IDisposable
         bool minimizedArg = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
 
         _singleInstanceMutex = new Mutex(true, "AppleMusicDC_SingleInstance", out bool isNew);
+        _ownsMutex = isNew;
         if (!isNew)
         {
             _singleInstanceMutex.Dispose();
@@ -64,11 +66,19 @@ public sealed partial class App : Application, IDisposable
             return;
         }
 
+        SessionEnding += (_, _) =>
+        {
+            StartupLogger.Log("SessionEnding received; initiating clean shutdown.");
+            ExitApplication();
+        };
+
         _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
         _showWindowWait = ThreadPool.RegisterWaitForSingleObject(
             _showWindowEvent,
             (_, _) => Dispatcher.BeginInvoke(() =>
             {
+                if (_isExiting || _disposed)
+                    return;
                 _tray?.EnsureTrayIcon();
                 ShowMainWindow();
             }),
@@ -82,14 +92,28 @@ public sealed partial class App : Application, IDisposable
         _coordinator = new PresenceCoordinator(_settings);
         _tray = new TrayIconManager();
 
-        _tray.OpenRequested += () => Dispatcher.Invoke(ShowMainWindow);
-        _tray.ToggleEnabledRequested += () => Dispatcher.Invoke(TogglePresenceFromTray);
-        _tray.ExitRequested += () => Dispatcher.Invoke(ExitApplication);
+        _tray.OpenRequested += () => Dispatcher.BeginInvoke(() =>
+        {
+            if (_isExiting || _disposed)
+                return;
+            ShowMainWindow();
+        });
+        _tray.ToggleEnabledRequested += () => Dispatcher.BeginInvoke(() =>
+        {
+            if (_isExiting || _disposed)
+                return;
+            TogglePresenceFromTray();
+        });
+        _tray.ExitRequested += () => Dispatcher.BeginInvoke(() => ExitApplication());
 
         _coordinator.StateUpdated += state =>
         {
+            if (_isExiting || _disposed)
+                return;
             Dispatcher.BeginInvoke(() =>
             {
+                if (_isExiting || _disposed)
+                    return;
                 _tray?.UpdateStatus(state, _settings.Enabled);
                 _mainWindow?.UpdateState(state);
             });
@@ -109,9 +133,12 @@ public sealed partial class App : Application, IDisposable
 
     private void ShowMainWindow()
     {
+        if (_isExiting || _disposed || _coordinator is null)
+            return;
+
         if (_mainWindow is null)
         {
-            _mainWindow = new MainWindow(_settings, _settingsService, _coordinator!, OnSettingsSaved);
+            _mainWindow = new MainWindow(_settings, _settingsService, _coordinator, OnSettingsSaved);
             _mainWindow.Closing += (_, args) =>
             {
                 if (!_isExiting)
@@ -121,8 +148,12 @@ public sealed partial class App : Application, IDisposable
                 }
             };
         }
+        else
+        {
+            _mainWindow.SyncStartupStateFromSystem();
+        }
 
-        _mainWindow.UpdateState(_coordinator!.LatestState);
+        _mainWindow.UpdateState(_coordinator.LatestState);
         _mainWindow.Show();
         if (_mainWindow.WindowState == WindowState.Minimized)
             _mainWindow.WindowState = WindowState.Normal;
@@ -132,13 +163,14 @@ public sealed partial class App : Application, IDisposable
     private void OnSettingsSaved(AppSettings updated)
     {
         _settings = updated;
-        _tray?.UpdateStatus(_coordinator!.LatestState, _settings.Enabled);
+        if (_coordinator is not null)
+            _tray?.UpdateStatus(_coordinator.LatestState, _settings.Enabled);
     }
 
     private void TogglePresenceFromTray()
     {
         _settings.Enabled = !_settings.Enabled;
-        _settingsService.Save(_settings);
+        _settingsService.Save(_settings, applyStartup: false);
         _coordinator?.UpdateSettings(_settings);
         _mainWindow?.SyncEnabledCheckbox(_settings.Enabled);
         if (_coordinator is not null)
@@ -151,13 +183,24 @@ public sealed partial class App : Application, IDisposable
             return;
 
         _isExiting = true;
+
+        try { _mainWindow?.Hide(); } catch { }
+        try { _tray?.Dispose(); } catch { }
+        _tray = null;
+
         try
         {
             if (_coordinator is not null)
-                await _coordinator.StopAsync();
+                await _coordinator.StopAsync(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception ex)
+        {
+            StartupLogger.Log($"ExitApplication StopAsync error: {ex.Message}");
         }
         finally
         {
+            try { _mainWindow?.Close(); } catch { }
+            _mainWindow = null;
             Dispose();
             Shutdown();
         }
@@ -179,7 +222,15 @@ public sealed partial class App : Application, IDisposable
         try { _showWindowEvent?.Dispose(); } catch { }
         try { _tray?.Dispose(); } catch { }
         try { _coordinator?.Dispose(); } catch { }
-        try { _singleInstanceMutex?.Dispose(); } catch { }
+        if (_singleInstanceMutex is not null)
+        {
+            if (_ownsMutex)
+            {
+                try { _singleInstanceMutex.ReleaseMutex(); } catch { }
+                _ownsMutex = false;
+            }
+            try { _singleInstanceMutex.Dispose(); } catch { }
+        }
         _showWindowWait = null;
         _showWindowEvent = null;
         _tray = null;

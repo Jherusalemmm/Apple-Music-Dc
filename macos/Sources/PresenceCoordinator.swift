@@ -74,8 +74,7 @@ final class PresenceCoordinator {
         latestNotificationTrack = nil
         stateLock.unlock()
 
-        _ = discord.clearActivity()
-        discord.disconnect()
+        discord.shutdown(timeoutSeconds: 1.0)
     }
 
     private func requestTick(useNotificationHint: Bool) {

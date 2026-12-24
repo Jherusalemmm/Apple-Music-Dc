@@ -12,7 +12,9 @@ final class DiscordIpcClient {
 
     private let rpcQueue = DispatchQueue(label: "com.jherusalemmm.applemusicdc.rpc")
     private let ioLock = NSLock()
+    private let fdLock = NSLock()
     private var sockFd: Int32 = -1
+    private var rawShutdownFd: Int32 = -1
     private var _lastStatus: String = "Bağlı değil"
 
     var lastStatus: String {
@@ -49,6 +51,9 @@ final class DiscordIpcClient {
         }
 
         sockFd = connectedFd
+        fdLock.lock()
+        rawShutdownFd = connectedFd
+        fdLock.unlock()
 
         Self.setReceiveTimeout(fd: connectedFd, seconds: 3)
 
@@ -159,9 +164,43 @@ final class DiscordIpcClient {
     }
 
     func disconnect() {
+        abortActiveConnection()
+        ioLock.lock()
+        _lastStatus = "Bağlantı kesildi"
+        ioLock.unlock()
+    }
+
+    func shutdown(timeoutSeconds: TimeInterval = 1.0) {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                done.signal()
+                return
+            }
+            if self.isConnected {
+                _ = self.clearActivity()
+            }
+            self.disconnect()
+            done.signal()
+        }
+
+        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            forceShutdownSocket()
+        }
+    }
+
+    private func forceShutdownSocket() {
+        fdLock.lock()
+        if rawShutdownFd >= 0 {
+            _ = Darwin.shutdown(rawShutdownFd, SHUT_RDWR)
+        }
+        fdLock.unlock()
+    }
+
+    private func abortActiveConnection() {
+        forceShutdownSocket()
         ioLock.lock()
         disconnectLocked()
-        _lastStatus = "Bağlantı kesildi"
         ioLock.unlock()
     }
 
@@ -231,6 +270,9 @@ final class DiscordIpcClient {
     }
 
     private func disconnectLocked() {
+        fdLock.lock()
+        rawShutdownFd = -1
+        fdLock.unlock()
         if sockFd >= 0 {
             _ = Darwin.shutdown(sockFd, SHUT_RDWR)
             _ = Darwin.close(sockFd)
@@ -374,10 +416,12 @@ final class DiscordIpcClient {
               let user = data["user"] as? [String: Any] else {
             return nil
         }
-        if let globalName = user["global_name"] as? String, !globalName.isEmpty {
+        if let globalName = (user["global_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !globalName.isEmpty {
             return globalName
         }
-        if let username = user["username"] as? String, !username.isEmpty {
+        if let username = (user["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !username.isEmpty {
             return username
         }
         return nil
