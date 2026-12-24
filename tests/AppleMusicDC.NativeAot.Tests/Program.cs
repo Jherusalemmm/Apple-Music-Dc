@@ -237,8 +237,8 @@ void CheckEqual<T>(string name, T actual, T expected)
     if (csprojPath is not null)
     {
         string csprojText = File.ReadAllText(csprojPath);
-        Check("Version 1.0.0", csprojText.Contains("<Version>1.0.0</Version>", StringComparison.Ordinal));
-        Check("FileVersion 1.0.0.0", csprojText.Contains("<FileVersion>1.0.0.0</FileVersion>", StringComparison.Ordinal));
+        Check("Version 1.0.1", csprojText.Contains("<Version>1.0.1</Version>", StringComparison.Ordinal));
+        Check("FileVersion 1.0.1.0", csprojText.Contains("<FileVersion>1.0.1.0</FileVersion>", StringComparison.Ordinal));
     }
 }
 
